@@ -6,9 +6,10 @@ Two base layers share the same layout; only the **left thumb** Ctrl/Gui keys swa
 
 | Profile | RGB (base layer) | OLED (beside the counter) |
 |---------|------------------|------------------|
-| Mac (default) | Neon light blue | Pine tree |
-| Windows | Deep amethyst purple | Snowy pine tree |
-| Nav (either profile) | White | Same counter + profile icon |
+| Mac (default) | Custom per-profile (default: neon light blue) | Pine tree |
+| Windows | Custom per-profile (default: deep amethyst purple) | Snowy pine tree |
+| Nav (either profile) | White (matches active profile brightness) | Same counter + profile icon |
+| Color Mode (`_COLOR`) | Left half = 20-color palette, right half = live preview + dim ramp | Brightness bar + `0`–`100` + profile tree |
 
 ### Switch profiles
 
@@ -20,6 +21,39 @@ power cycles** - it is mirrored into user EEPROM whenever it changes and re-appl
 so the board comes back up on whichever profile you left it on.
 
 Both OLEDs read the synced layer state (not a master-only variable), so the tree updates on the left and right half together.
+
+## Per-profile color switcher
+
+Each profile (Mac and Windows) stores its own independent RGB color and brightness locally in EEPROM (`EECONFIG_USER_DATA_SIZE = 11`), so you can customize colors and dimming on the keyboard without reflashing. Upgrading from the previous firmware preserves your existing lifetime keypress total and active profile automatically.
+
+### Enter and exit Color Mode
+
+1. **Hold** the nav-layer key (inner left thumb) and **tap `C`**.
+2. Release nav — Color Mode stays active with both hands free.
+3. Tap **`Esc`**, **`Space`**, **`Enter`**, or the **Nav thumb** to exit and save your changes to EEPROM.
+
+### Color Mode controls
+
+- **Left half (`1`–`5`, `Q`–`T`, `A`–`G`, `Z`–`B`) — 20 color swatches:** every key glows in the exact color it selects:
+  - Row `1`–`5`: Red, Coral, Orange, Amber, Yellow
+  - Row `Q`–`T`: Lime, Green, Mint, Neon Cyan *(Mac default)*, Sky Blue
+  - Row `A`–`G`: Royal Blue, Indigo, Amethyst Purple *(Windows default)*, Magenta, Hot Pink
+  - Row `Z`–`B`: Warm White, Pure White, Ice Blue, Lavender, Rose
+- **Left outer column:**
+  - `Esc` *(white)*: exit Color Mode
+  - `Tab` *(other profile's color)*: switch between Mac and Windows while staying in Color Mode (watch the OLED pine tree)
+  - `LCtl` *(current profile's default color)*: reset the active profile back to its factory default
+  - `LSft` *(red when on, green when off)*: toggle RGB off/on for the active profile
+- **Right half — live preview & dimmer:**
+  - Top row ``6 7 8 9 0 ` ``: 6 direct brightness levels (**Off, 20%, 40%, 60%, 80%, 100%**), each glowing at that brightness in your chosen color
+  - `I` / `K`: brightness up / down
+  - `J` / `L`: fine-tune hue around the color wheel
+  - `U` / `O`: saturation down / up (pastel ↔ vivid)
+  - Remaining right-half keys glow solid in your chosen color and brightness as a live preview.
+- **Encoders in Color Mode:**
+  - **Left knob:** turn to fine-tune hue; press to reset to factory default
+  - **Right knob:** turn to dim/brighten smoothly; press to toggle RGB off/on
+- **OLED in Color Mode:** shows a live brightness progress bar, `0`–`100` readout, and the active profile's pine tree.
 
 ## OLED keypress counter
 
@@ -39,8 +73,9 @@ subscripts below):
 Values are truncated rather than rounded, so the readout ticks like an odometer.
 
 The number **survives unplugging** - it is stored in user EEPROM
-(`EECONFIG_USER_DATA_SIZE`, which also holds the active OS profile: bytes 0-3 are the
-count, byte 4 is the profile flag). It is deliberately *not* written on every keystroke:
+(`EECONFIG_USER_DATA_SIZE`, which also holds the active OS profile and per-profile
+RGB colors: bytes 0-3 are the count, byte 4 is the profile flag, bytes 5-10 are
+Mac and Windows HSV colors). It is deliberately *not* written on every keystroke:
 EEPROM cells endure only ~100k writes, so a per-keystroke write would wear the
 controller out within hours. Instead the total is flushed 30 s after you stop
 typing, or every 2,000 presses during a long session. A hard unplug can therefore

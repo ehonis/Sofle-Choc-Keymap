@@ -11,10 +11,13 @@
 #    include "transactions.h"
 #endif
 
+#include "eeprom.h"
+#include "nvm_eeprom_eeconfig_internal.h"
 #include <string.h>
 
 /*
- * Layer order matters: nav overlays MUST be the highest layer numbers.
+ * Layer order matters: nav overlays sit above base layers, and _COLOR sits highest
+ * so Color Mode can customize whichever profile (_BASE or _BASE_WIN) is active beneath.
  * QMK resolves keys from the highest active layer downward.
  *
  * _NAV_SYM and _NAV_SYM_WIN are separate so Windows can use LCTL (not LALT) for
@@ -26,21 +29,72 @@
  *   Mac + nav:      layers 0 + 2  → highest 2 (_NAV_SYM)
  *   Win typing:     layer 1
  *   Win + nav:      layers 1 + 3  → highest 3 (_NAV_SYM_WIN)
+ *   Color mode:     layer 0 (+ 1 if Win) + 4 → highest 4 (_COLOR)
  */
-enum sofle_layers { _BASE = 0, _BASE_WIN = 1, _NAV_SYM = 2, _NAV_SYM_WIN = 3 };
+enum sofle_layers { _BASE = 0, _BASE_WIN = 1, _NAV_SYM = 2, _NAV_SYM_WIN = 3, _COLOR = 4 };
 
 /*
- * Nav-layer keys where raw QMK aliases misbehave (always emit the shifted char).
+ * Custom keycodes:
  *
- * PLU_EQ  — `=` unshifted, `+` with Shift  (KC_PLUS / KC_EQL)
- * LBR_BRC — `[` unshifted, `{` with Shift  (KC_LCBR is Shift+LBRC only)
- * RBR_BRC — `]` unshifted, `}` with Shift  (KC_RCBR is Shift+RBRC only)
- * ZOOM_IN — browser/page zoom in using the active profile's native shortcut:
- *           Command+Plus on macOS or Ctrl+Plus on Windows.
- * ZOOM_OUT — the inverse action used when the nav key is held:
- *            Command+Minus on macOS or Ctrl+Minus on Windows.
+ * Nav-layer keys where raw QMK aliases misbehave (always emit the shifted char):
+ *   PLU_EQ   — `=` unshifted, `+` with Shift  (KC_PLUS / KC_EQL)
+ *   LBR_BRC  — `[` unshifted, `{` with Shift  (KC_LCBR is Shift+LBRC only)
+ *   RBR_BRC  — `]` unshifted, `}` with Shift  (KC_RCBR is Shift+RBRC only)
+ *   ZOOM_IN  — Command+Plus on macOS or Ctrl+Plus on Windows.
+ *   ZOOM_OUT — Command+Minus on macOS or Ctrl+Minus on Windows.
+ *
+ * Color switcher (_COLOR) keys:
+ *   CLR_EXIT         — leave Color Mode and flush any color edits to EEPROM
+ *   CLR_RESET        — restore the active profile's factory default color
+ *   CLR_TOGGLE       — toggle the active profile between Off (v=0) and its previous brightness
+ *   CLR_VAL_UP/DN    — step brightness up/down
+ *   CLR_HUE_UP/DN    — nudge hue around the color wheel
+ *   CLR_SAT_UP/DN    — adjust saturation (pastel <-> vivid)
+ *   CLR_V0..CLR_V5   — 6 direct brightness presets (0%, 20%, 40%, 60%, 80%, 100%)
+ *   CLR_SW00..SW19   — 20 preset color swatches on the left half
  */
-enum custom_keycodes { PLU_EQ = SAFE_RANGE, LBR_BRC, RBR_BRC, ZOOM_IN, ZOOM_OUT };
+enum custom_keycodes {
+    PLU_EQ = SAFE_RANGE,
+    LBR_BRC,
+    RBR_BRC,
+    ZOOM_IN,
+    ZOOM_OUT,
+    CLR_EXIT,
+    CLR_RESET,
+    CLR_TOGGLE,
+    CLR_VAL_UP,
+    CLR_VAL_DN,
+    CLR_HUE_UP,
+    CLR_HUE_DN,
+    CLR_SAT_UP,
+    CLR_SAT_DN,
+    CLR_V0,
+    CLR_V1,
+    CLR_V2,
+    CLR_V3,
+    CLR_V4,
+    CLR_V5,
+    CLR_SW00,
+    CLR_SW01,
+    CLR_SW02,
+    CLR_SW03,
+    CLR_SW04,
+    CLR_SW05,
+    CLR_SW06,
+    CLR_SW07,
+    CLR_SW08,
+    CLR_SW09,
+    CLR_SW10,
+    CLR_SW11,
+    CLR_SW12,
+    CLR_SW13,
+    CLR_SW14,
+    CLR_SW15,
+    CLR_SW16,
+    CLR_SW17,
+    CLR_SW18,
+    CLR_SW19,
+};
 
 /*
  * Profile = is the _BASE_WIN bit set in the (split-synced) layer_state.
@@ -62,40 +116,247 @@ static bool is_windows_profile_active(void) {
  * is overwritten every transport frame from the master (`PUT_RGB_MATRIX` in split_common). Running
  * EEPROM fixes on the slave does nothing visible because the master keeps pushing its state.
  *
- * Also, `eeconfig_update_rgb_matrix_default()` updates RAM + EEPROM but does not bump `rgb_task_state`,
- * so the running animation can stick until something restarts the effect; `rgb_matrix_mode_noeeprom`
- * forces a fresh STARTING phase.
+ * Per-profile colors (Mac = index 0, Windows = index 1) are stored in user EEPROM and
+ * customized on-board via the _COLOR layer (Hold Nav + Tap C).
  */
-#ifdef RGB_MATRIX_ENABLE
+#define COLOR_DEFAULT_MAC_H 128 /* bright neon light blue */
+#define COLOR_DEFAULT_MAC_S 255
+#define COLOR_DEFAULT_WIN_H 191 /* deep amethyst purple   */
+#define COLOR_DEFAULT_WIN_S 255
+
+#define COLOR_HUE_STEP 8
+#define COLOR_SAT_STEP 16
+#define COLOR_VAL_STEP (RGB_MATRIX_MAXIMUM_BRIGHTNESS >= 160 ? 16 : 10)
+#define COLOR_IDLE_SAVE_MS 3000
+
+typedef struct {
+    uint8_t h;
+    uint8_t s;
+} color_swatch_t;
+
 /*
- * Layer color palette (HSV 0–255). Brightness is still capped by RGB_MATRIX_MAXIMUM_BRIGHTNESS.
- *
- *   Mac base (_BASE)           — neon light blue
- *   Windows base (_BASE_WIN)   — deep amethyst purple
- *   Nav overlays (_NAV_SYM*)   — white (in-between / held-nav cue)
+ * 20 preset color swatches mapped 1:1 to left half rows 0..3, cols 1..5.
+ * Each key glows in its own swatch color while _COLOR is active.
  */
+static const color_swatch_t PROGMEM color_swatches[20] = {
+    /* Row 0 (1-5): Warm / Fire */
+    {0,   255}, /* Red               */
+    {12,  255}, /* Coral / Vermilion */
+    {22,  255}, /* Orange            */
+    {34,  255}, /* Amber / Gold      */
+    {46,  255}, /* Yellow            */
+    /* Row 1 (Q-T): Nature / Cool */
+    {64,  255}, /* Lime              */
+    {85,  255}, /* Green             */
+    {108, 255}, /* Mint / Seafoam    */
+    {128, 255}, /* Neon Cyan (Mac)   */
+    {146, 255}, /* Sky Blue          */
+    /* Row 2 (A-G): Blue / Purple / Pink */
+    {166, 255}, /* Royal Blue        */
+    {180, 255}, /* Indigo            */
+    {191, 255}, /* Amethyst (Win)    */
+    {216, 255}, /* Magenta           */
+    {236, 255}, /* Hot Pink          */
+    /* Row 3 (Z-B): Pastels & Whites */
+    {28,  95},  /* Warm White        */
+    {0,   0},   /* Pure White        */
+    {136, 120}, /* Ice Blue          */
+    {198, 130}, /* Lavender          */
+    {244, 125}, /* Rose / Peach      */
+};
+
+static hsv_t    profile_colors[2] = {
+    {COLOR_DEFAULT_MAC_H, COLOR_DEFAULT_MAC_S, RGB_MATRIX_DEFAULT_VAL},
+    {COLOR_DEFAULT_WIN_H, COLOR_DEFAULT_WIN_S, RGB_MATRIX_DEFAULT_VAL},
+};
+static hsv_t    profile_colors_saved[2];
+static uint8_t  profile_last_nonzero_v[2] = {RGB_MATRIX_DEFAULT_VAL, RGB_MATRIX_DEFAULT_VAL};
+static uint32_t color_last_edit           = 0;
+static bool     color_dirty               = false;
+
+static hsv_t color_default_for_profile(uint8_t idx) {
+    if (idx != 0) {
+        return (hsv_t){COLOR_DEFAULT_WIN_H, COLOR_DEFAULT_WIN_S, RGB_MATRIX_DEFAULT_VAL};
+    }
+    return (hsv_t){COLOR_DEFAULT_MAC_H, COLOR_DEFAULT_MAC_S, RGB_MATRIX_DEFAULT_VAL};
+}
+
+static uint8_t active_profile_index(void) {
+    return is_windows_profile_active() ? 1 : 0;
+}
+
+#ifdef RGB_MATRIX_ENABLE
 static void set_layer_rgb(layer_state_t state) {
     if (!is_keyboard_master()) {
         return;
     }
 
+    uint8_t idx = (state & (1UL << _BASE_WIN)) ? 1 : 0;
+    hsv_t   c   = profile_colors[idx];
+
     rgb_matrix_mode_noeeprom(RGB_MATRIX_SOLID_COLOR);
     switch (get_highest_layer(state)) {
         case _NAV_SYM:
         case _NAV_SYM_WIN:
-            /* Nav overlay — white so held-nav reads as a clean “in between” state. */
-            rgb_matrix_sethsv_noeeprom(0, 0, 255);
+            /* Nav overlay — white at the active profile's brightness (respects dimming). */
+            rgb_matrix_sethsv_noeeprom(0, 0, c.v);
             break;
+        case _COLOR:
         case _BASE_WIN:
-            /* Windows typing profile — deep amethyst purple. */
-            rgb_matrix_sethsv_noeeprom(191, 255, 255);
-            break;
         case _BASE:
         default:
-            /* Mac typing profile — bright neon light blue. */
-            rgb_matrix_sethsv_noeeprom(128, 255, 255);
+            /* Active profile's saved color (also acts as live preview on right half in _COLOR). */
+            rgb_matrix_sethsv_noeeprom(c.h, c.s, c.v);
             break;
     }
+}
+
+static void color_mark_changed(uint8_t idx) {
+    if (profile_colors[idx].v > RGB_MATRIX_MAXIMUM_BRIGHTNESS) {
+        profile_colors[idx].v = RGB_MATRIX_MAXIMUM_BRIGHTNESS;
+    }
+    if (profile_colors[idx].v > 0) {
+        profile_last_nonzero_v[idx] = profile_colors[idx].v;
+    }
+    color_dirty     = true;
+    color_last_edit = timer_read32();
+    set_layer_rgb(layer_state);
+}
+
+static void color_select_swatch(uint8_t swatch_idx) {
+    uint8_t        idx = active_profile_index();
+    color_swatch_t sw;
+    memcpy_P(&sw, &color_swatches[swatch_idx], sizeof(sw));
+    profile_colors[idx].h = sw.h;
+    profile_colors[idx].s = sw.s;
+    /* If this profile was dimmed all the way off, bring it back so the chosen color is visible. */
+    if (profile_colors[idx].v == 0) {
+        profile_colors[idx].v = profile_last_nonzero_v[idx] > 0 ? profile_last_nonzero_v[idx] : RGB_MATRIX_DEFAULT_VAL;
+    }
+    color_mark_changed(idx);
+}
+
+static void color_set_brightness_step(uint8_t step) {
+    uint8_t idx = active_profile_index();
+    profile_colors[idx].v = (uint8_t)((uint16_t)step * RGB_MATRIX_MAXIMUM_BRIGHTNESS / 5U);
+    color_mark_changed(idx);
+}
+
+static void color_step_val(int8_t delta) {
+    uint8_t idx = active_profile_index();
+    int16_t nv  = (int16_t)profile_colors[idx].v + delta;
+    if (nv < 0) nv = 0;
+    if (nv > RGB_MATRIX_MAXIMUM_BRIGHTNESS) nv = RGB_MATRIX_MAXIMUM_BRIGHTNESS;
+    profile_colors[idx].v = (uint8_t)nv;
+    color_mark_changed(idx);
+}
+
+static void color_step_hue(int8_t delta) {
+    uint8_t idx = active_profile_index();
+    profile_colors[idx].h = (uint8_t)(profile_colors[idx].h + delta);
+    color_mark_changed(idx);
+}
+
+static void color_step_sat(int8_t delta) {
+    uint8_t idx = active_profile_index();
+    int16_t ns  = (int16_t)profile_colors[idx].s + delta;
+    if (ns < 0) ns = 0;
+    if (ns > 255) ns = 255;
+    profile_colors[idx].s = (uint8_t)ns;
+    color_mark_changed(idx);
+}
+
+static void color_toggle_off(void) {
+    uint8_t idx = active_profile_index();
+    if (profile_colors[idx].v > 0) {
+        profile_last_nonzero_v[idx] = profile_colors[idx].v;
+        profile_colors[idx].v       = 0;
+    } else {
+        profile_colors[idx].v = profile_last_nonzero_v[idx] > 0 ? profile_last_nonzero_v[idx] : RGB_MATRIX_DEFAULT_VAL;
+    }
+    color_mark_changed(idx);
+}
+
+static void color_reset_active(void) {
+    uint8_t idx         = active_profile_index();
+    profile_colors[idx] = color_default_for_profile(idx);
+    color_mark_changed(idx);
+}
+
+/*
+ * Per-key palette rendering while _COLOR is active. Runs on both halves independently
+ * using the split-synced layer_state and rgb_matrix_config.hsv:
+ *   - Left half rows 0..3, cols 1..5: 20 swatches glowing in their exact color
+ *   - Left half col 0: Exit (white), Switch Profile (other profile hue),
+ *                      Reset Default (this profile's default hue), Off/On (red/green)
+ *   - Right half row 0 (6..`): 6-step brightness ramp (0%..100%) in the active hue/sat
+ *   - Rest of right half: untouched so SOLID_COLOR displays the live preview
+ */
+bool rgb_matrix_indicators_advanced_user(uint8_t led_min, uint8_t led_max) {
+    if (get_highest_layer(layer_state) != _COLOR) {
+        return false;
+    }
+
+    hsv_t   cur      = rgb_matrix_get_hsv();
+    uint8_t swatch_v = cur.v < 48 ? 48 : cur.v;
+    if (swatch_v > RGB_MATRIX_MAXIMUM_BRIGHTNESS) {
+        swatch_v = RGB_MATRIX_MAXIMUM_BRIGHTNESS;
+    }
+
+    /* Left half: 20 preset color swatches (rows 0..3, cols 1..5). */
+    for (uint8_t row = 0; row < 4; row++) {
+        for (uint8_t col = 1; col <= 5; col++) {
+            uint8_t led = g_led_config.matrix_co[row][col];
+            if (led == NO_LED || led < led_min || led >= led_max) {
+                continue;
+            }
+            color_swatch_t sw;
+            memcpy_P(&sw, &color_swatches[row * 5 + (col - 1)], sizeof(sw));
+            rgb_t rgb = hsv_to_rgb((hsv_t){sw.h, sw.s, swatch_v});
+            rgb_matrix_set_color(led, rgb.r, rgb.g, rgb.b);
+        }
+    }
+
+    /* Left outer column (col 0): control key cues. */
+    bool    win    = is_windows_profile_active();
+    uint8_t led_c0;
+
+    led_c0 = g_led_config.matrix_co[0][0]; /* Esc: Exit Color Mode (white) */
+    if (led_c0 != NO_LED && led_c0 >= led_min && led_c0 < led_max) {
+        rgb_t rgb = hsv_to_rgb((hsv_t){0, 0, swatch_v});
+        rgb_matrix_set_color(led_c0, rgb.r, rgb.g, rgb.b);
+    }
+
+    led_c0 = g_led_config.matrix_co[1][0]; /* Tab: Switch Profile (other profile's default hue) */
+    if (led_c0 != NO_LED && led_c0 >= led_min && led_c0 < led_max) {
+        rgb_t rgb = hsv_to_rgb((hsv_t){win ? COLOR_DEFAULT_MAC_H : COLOR_DEFAULT_WIN_H, 255, swatch_v});
+        rgb_matrix_set_color(led_c0, rgb.r, rgb.g, rgb.b);
+    }
+
+    led_c0 = g_led_config.matrix_co[2][0]; /* LCtl: Reset to this profile's factory default */
+    if (led_c0 != NO_LED && led_c0 >= led_min && led_c0 < led_max) {
+        rgb_t rgb = hsv_to_rgb((hsv_t){win ? COLOR_DEFAULT_WIN_H : COLOR_DEFAULT_MAC_H, 255, swatch_v});
+        rgb_matrix_set_color(led_c0, rgb.r, rgb.g, rgb.b);
+    }
+
+    led_c0 = g_led_config.matrix_co[3][0]; /* LSft: Off/On toggle (dim red when on, green when off) */
+    if (led_c0 != NO_LED && led_c0 >= led_min && led_c0 < led_max) {
+        rgb_t rgb = hsv_to_rgb((hsv_t){cur.v > 0 ? 0 : 85, 255, (uint8_t)(swatch_v / 2)});
+        rgb_matrix_set_color(led_c0, rgb.r, rgb.g, rgb.b);
+    }
+
+    /* Right number row (6..`, matrix row 5, cols 5..0): visual 0%..100% brightness ramp. */
+    for (uint8_t step = 0; step <= 5; step++) {
+        uint8_t led = g_led_config.matrix_co[5][5 - step];
+        if (led == NO_LED || led < led_min || led >= led_max) {
+            continue;
+        }
+        uint8_t step_v = (uint8_t)((uint16_t)step * RGB_MATRIX_MAXIMUM_BRIGHTNESS / 5U);
+        rgb_t   rgb    = hsv_to_rgb((hsv_t){cur.h, cur.s, step_v});
+        rgb_matrix_set_color(led, rgb.r, rgb.g, rgb.b);
+    }
+
+    return false;
 }
 #endif
 
@@ -128,6 +389,8 @@ static void set_layer_rgb(layer_state_t state) {
 /* Byte offsets inside the user EEPROM datablock (total size set in config.h). */
 #define EE_OFFSET_CHARCOUNT 0 /* uint32_t lifetime keypress total */
 #define EE_OFFSET_PROFILE 4   /* uint8_t  1 = Windows, 0 = Mac    */
+#define EE_OFFSET_COLORS 5    /* hsv_t[2] Mac (5..7), Win (8..10) */
+#define EE_PREV_DATA_VERSION 5UL
 
 static uint32_t charcount_total    = 0; /* live total rendered on both OLEDs */
 static uint32_t charcount_saved    = 0; /* last total written to EEPROM      */
@@ -135,13 +398,27 @@ static uint32_t charcount_last_key = 0; /* timer for the idle flush          */
 
 /*
  * QMK calls this when the user EEPROM block is missing or stale (a fresh board,
- * or after an EEPROM clear). Seed the stored total at zero.
+ * an EEPROM clear, or an upgrade from the older 5-byte datablock).
+ * When upgrading from v5, preserve the existing lifetime keypress total and profile
+ * before appending the default per-profile colors.
  */
 void eeconfig_init_user_datablock(void) {
-    uint32_t zero_count   = 0;
-    uint8_t  zero_profile = 0;
-    eeconfig_update_user_datablock(&zero_count, EE_OFFSET_CHARCOUNT, sizeof(zero_count));
-    eeconfig_update_user_datablock(&zero_profile, EE_OFFSET_PROFILE, sizeof(zero_profile));
+    uint32_t count   = 0;
+    uint8_t  profile = 0;
+
+    if (eeprom_read_dword(EECONFIG_USER) == EE_PREV_DATA_VERSION) {
+        eeprom_read_block(&count, EECONFIG_USER_DATABLOCK + EE_OFFSET_CHARCOUNT, sizeof(count));
+        eeprom_read_block(&profile, EECONFIG_USER_DATABLOCK + EE_OFFSET_PROFILE, sizeof(profile));
+    }
+
+    hsv_t defaults[2] = {
+        color_default_for_profile(0),
+        color_default_for_profile(1),
+    };
+
+    eeconfig_update_user_datablock(&count, EE_OFFSET_CHARCOUNT, sizeof(count));
+    eeconfig_update_user_datablock(&profile, EE_OFFSET_PROFILE, sizeof(profile));
+    eeconfig_update_user_datablock(defaults, EE_OFFSET_COLORS, sizeof(defaults));
 }
 
 /*
@@ -155,22 +432,45 @@ void eeconfig_init_user_datablock(void) {
  * profile_tracking stays false until the stored value has been loaded, so the
  * layer_on() call below cannot write the value straight back out again.
  */
-static bool profile_tracking  = false;
+static bool profile_tracking   = false;
 static bool profile_stored_win = false;
 
 static void user_eeprom_load(void) {
     uint8_t stored_profile = 0;
 
-    if (eeconfig_is_user_datablock_valid()) {
-        eeconfig_read_user_datablock(&charcount_total, EE_OFFSET_CHARCOUNT, sizeof(charcount_total));
-        eeconfig_read_user_datablock(&stored_profile, EE_OFFSET_PROFILE, sizeof(stored_profile));
-    } else {
-        charcount_total = 0;
+    if (!eeconfig_is_user_datablock_valid()) {
         eeconfig_init_user_datablock();
     }
 
+    eeconfig_read_user_datablock(&charcount_total, EE_OFFSET_CHARCOUNT, sizeof(charcount_total));
+    eeconfig_read_user_datablock(&stored_profile, EE_OFFSET_PROFILE, sizeof(stored_profile));
+    eeconfig_read_user_datablock(profile_colors, EE_OFFSET_COLORS, sizeof(profile_colors));
+
+    for (uint8_t i = 0; i < 2; i++) {
+        if (profile_colors[i].v > RGB_MATRIX_MAXIMUM_BRIGHTNESS) {
+            profile_colors[i].v = RGB_MATRIX_MAXIMUM_BRIGHTNESS;
+        }
+        profile_last_nonzero_v[i] = profile_colors[i].v > 0 ? profile_colors[i].v : RGB_MATRIX_DEFAULT_VAL;
+    }
+
+    memcpy(profile_colors_saved, profile_colors, sizeof(profile_colors));
     charcount_saved    = charcount_total;
     profile_stored_win = (stored_profile != 0);
+}
+
+static void color_eeprom_flush(void) {
+    color_dirty = false;
+    if (memcmp(profile_colors, profile_colors_saved, sizeof(profile_colors)) == 0) {
+        return;
+    }
+    eeconfig_update_user_datablock(profile_colors, EE_OFFSET_COLORS, sizeof(profile_colors));
+    memcpy(profile_colors_saved, profile_colors, sizeof(profile_colors));
+}
+
+static void color_maybe_flush(void) {
+    if (color_dirty && timer_elapsed32(color_last_edit) >= COLOR_IDLE_SAVE_MS) {
+        color_eeprom_flush();
+    }
 }
 
 static void charcount_flush(void) {
@@ -227,7 +527,10 @@ void keyboard_post_init_user(void) {
     if (!is_keyboard_master()) {
         return;
     }
-    eeconfig_update_rgb_matrix_default();
+    if (rgb_matrix_get_mode() != RGB_MATRIX_SOLID_COLOR) {
+        eeconfig_update_rgb_matrix_default();
+    }
+    rgb_matrix_enable_noeeprom();
     set_layer_rgb(layer_state);
 #endif
 }
@@ -238,6 +541,7 @@ void housekeeping_task_user(void) {
     }
 
     charcount_maybe_flush();
+    color_maybe_flush();
 
 #ifdef SPLIT_KEYBOARD
     /* Push the total to the slave at most ~4x a second, and only when it moved. */
@@ -263,9 +567,14 @@ layer_state_t layer_state_set_user(layer_state_t state) {
      * pointless and hard on the cells.
      */
     if (profile_tracking && is_keyboard_master()) {
+        /* Flush pending color edits right away when leaving Color Mode. */
+        if (color_dirty && get_highest_layer(state) != _COLOR) {
+            color_eeprom_flush();
+        }
+
         bool win = (state & (1UL << _BASE_WIN)) != 0;
         if (win != profile_stored_win) {
-            profile_stored_win  = win;
+            profile_stored_win     = win;
             uint8_t stored_profile = win ? 1 : 0;
             eeconfig_update_user_datablock(&stored_profile, EE_OFFSET_PROFILE, sizeof(stored_profile));
         }
@@ -505,12 +814,17 @@ static uint8_t charcount_format(uint32_t v, uint8_t *out) {
     return n;
 }
 
-bool oled_task_user(void) {
-    oled_clear();
+static void draw_glyph_sequence(uint8_t x, const uint8_t *glyphs, uint8_t n) {
+    for (uint8_t i = 0; i < n; i++) {
+        if (i > 0) {
+            x = (uint8_t)(x + glyph_gap(glyphs[i - 1], glyphs[i]));
+        }
+        draw_glyph(x, glyphs[i]);
+        x = (uint8_t)(x + glyph_width(glyphs[i]));
+    }
+}
 
-    uint8_t glyphs[8];
-    uint8_t n = charcount_format(charcount_total, glyphs);
-
+static uint16_t measure_glyph_sequence(const uint8_t *glyphs, uint8_t n) {
     uint16_t total_w = 0;
     for (uint8_t i = 0; i < n; i++) {
         total_w = (uint16_t)(total_w + glyph_width(glyphs[i]));
@@ -518,24 +832,73 @@ bool oled_task_user(void) {
             total_w = (uint16_t)(total_w + glyph_gap(glyphs[i - 1], glyphs[i]));
         }
     }
+    return total_w;
+}
+
+#ifdef RGB_MATRIX_ENABLE
+/* Draw a compact brightness meter bar + 0..100 readout while in Color Mode. */
+static void oled_draw_color_mode(uint8_t field_w) {
+    const uint8_t bar_x = 2;
+    const uint8_t bar_y = 10;
+    const uint8_t bar_w = 50;
+    const uint8_t bar_h = 12;
+
+    uint8_t pct = (uint8_t)(((uint16_t)rgb_matrix_get_val() * 100U + (RGB_MATRIX_MAXIMUM_BRIGHTNESS / 2U)) / RGB_MATRIX_MAXIMUM_BRIGHTNESS);
+    if (pct > 100U) {
+        pct = 100U;
+    }
+
+    /* 1 px rectangular outline */
+    for (uint8_t x = bar_x; x < bar_x + bar_w; x++) {
+        oled_write_pixel(x, bar_y, true);
+        oled_write_pixel(x, (uint8_t)(bar_y + bar_h - 1), true);
+    }
+    for (uint8_t y = bar_y; y < bar_y + bar_h; y++) {
+        oled_write_pixel(bar_x, y, true);
+        oled_write_pixel((uint8_t)(bar_x + bar_w - 1), y, true);
+    }
+
+    /* Proportional inner fill */
+    uint8_t fill_w = (uint8_t)((uint16_t)pct * (bar_w - 4U) / 100U);
+    for (uint8_t x = 0; x < fill_w; x++) {
+        for (uint8_t y = (uint8_t)(bar_y + 2); y < (uint8_t)(bar_y + bar_h - 2); y++) {
+            oled_write_pixel((uint8_t)(bar_x + 2 + x), y, true);
+        }
+    }
+
+    uint8_t  glyphs[4];
+    uint8_t  n       = charcount_format(pct, glyphs);
+    uint16_t total_w = measure_glyph_sequence(glyphs, n);
+    uint8_t  num_x0  = (uint8_t)(bar_x + bar_w + 4);
+    uint8_t  num_w   = (uint8_t)(field_w - num_x0);
+    uint8_t  x       = (total_w < num_w) ? (uint8_t)(num_x0 + (num_w - total_w) / 2) : num_x0;
+    draw_glyph_sequence(x, glyphs, n);
+}
+#endif
+
+bool oled_task_user(void) {
+    oled_clear();
 
     /*
      * Landscape canvas: 128 w x 32 h.
      * The profile badge (tree) keeps its cell flush to the right edge, bottom row
-     * level with the digits' bottom row; the number is centred in what is left.
+     * level with the digits' bottom row; the number (or Color Mode meter) fills the rest.
      */
     const uint8_t icon_x  = 128 - ICON_W;
     const uint8_t icon_y  = GLYPH_BASELINE - ICON_H;
     const uint8_t field_w = icon_x - 4;
 
-    uint8_t x = (total_w < field_w) ? (uint8_t)((field_w - total_w) / 2) : 0;
-
-    for (uint8_t i = 0; i < n; i++) {
-        if (i > 0) {
-            x = (uint8_t)(x + glyph_gap(glyphs[i - 1], glyphs[i]));
-        }
-        draw_glyph(x, glyphs[i]);
-        x = (uint8_t)(x + glyph_width(glyphs[i]));
+#ifdef RGB_MATRIX_ENABLE
+    if (get_highest_layer(layer_state) == _COLOR) {
+        oled_draw_color_mode(field_w);
+    } else
+#endif
+    {
+        uint8_t  glyphs[8];
+        uint8_t  n       = charcount_format(charcount_total, glyphs);
+        uint16_t total_w = measure_glyph_sequence(glyphs, n);
+        uint8_t  x       = (total_w < field_w) ? (uint8_t)((field_w - total_w) / 2) : 0;
+        draw_glyph_sequence(x, glyphs, n);
     }
 
     if (is_windows_profile_active()) {
@@ -614,6 +977,41 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
                 tap_code16(G(KC_MINS));
             }
             return false;
+        case CLR_EXIT:
+            layer_off(_COLOR);
+            return false;
+#ifdef RGB_MATRIX_ENABLE
+        case CLR_RESET:
+            color_reset_active();
+            return false;
+        case CLR_TOGGLE:
+            color_toggle_off();
+            return false;
+        case CLR_VAL_UP:
+            color_step_val(COLOR_VAL_STEP);
+            return false;
+        case CLR_VAL_DN:
+            color_step_val(-COLOR_VAL_STEP);
+            return false;
+        case CLR_HUE_UP:
+            color_step_hue(COLOR_HUE_STEP);
+            return false;
+        case CLR_HUE_DN:
+            color_step_hue(-COLOR_HUE_STEP);
+            return false;
+        case CLR_SAT_UP:
+            color_step_sat(COLOR_SAT_STEP);
+            return false;
+        case CLR_SAT_DN:
+            color_step_sat(-COLOR_SAT_STEP);
+            return false;
+        case CLR_V0 ... CLR_V5:
+            color_set_brightness_step((uint8_t)(keycode - CLR_V0));
+            return false;
+        case CLR_SW00 ... CLR_SW19:
+            color_select_swatch((uint8_t)(keycode - CLR_SW00));
+            return false;
+#endif
     }
 
     return true;
@@ -665,6 +1063,7 @@ const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
 /*
  * Mac / Linux nav overlay (_NAV_SYM):
  * - TG(_BASE_WIN) top-left toggles the Windows profile (tap while holding nav).
+ * - TG(_COLOR) on C enters Color Switcher mode for the active profile.
  * - Pressing the left encoder while nav is held zooms the page out.
  * - F1–F10 on left rows 0–1 (1–5 and Q–T); arrows on right hand only (I/J/K/L).
  * - Homerow LALT on A/S so Option+arrows still work when combined with arrow keys.
@@ -675,7 +1074,7 @@ const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
     TG(_BASE_WIN), KC_F1, KC_F2, KC_F3, KC_F4, KC_F5,               KC_NO, KC_NO, KC_NO, LBR_BRC, RBR_BRC, KC_NO,
     KC_NO, KC_F6, KC_F7, KC_F8, KC_F9, KC_F10,                      KC_NO, KC_NO, KC_UP,   KC_NO,   KC_NO,   KC_NO,
     KC_LALT, KC_LALT, KC_NO, KC_NO, KC_NO, KC_NO,                   KC_NO, KC_LEFT, KC_DOWN, KC_RGHT, KC_MINS, PLU_EQ,
-    KC_LSFT, KC_NO, KC_NO, KC_NO, KC_NO, KC_NO, ZOOM_OUT,          KC_MPLY, KC_NO,   KC_NO,    KC_NO,   KC_NO,   KC_NO,   KC_NO,
+    KC_LSFT, KC_NO, KC_NO, TG(_COLOR), KC_NO, KC_NO, ZOOM_OUT,      KC_MPLY, KC_NO,   KC_NO,    KC_NO,   KC_NO,   KC_NO,   KC_NO,
            KC_NO, KC_NO, KC_LGUI, KC_NO, KC_SPC,                    KC_LALT, KC_BSPC, KC_NO, KC_NO, KC_NO
 ),
 
@@ -683,6 +1082,7 @@ const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
  * Windows nav overlay (_NAV_SYM_WIN):
  * - Same layout as _NAV_SYM, but LCTL replaces LALT so Ctrl+arrows match Windows
  *   word/paragraph navigation (same finger positions as Mac Option+arrows).
+ * - TG(_COLOR) on C enters Color Switcher mode for the active profile.
  * - Pressing the left encoder while nav is held zooms the page out.
  * - F1–F10 on left rows 0–1 (1–5 and Q–T); F11 on `; Tab → F12.
  * - Arrows on right hand only (I/J/K/L); H → Ctrl+Alt+Del.
@@ -693,8 +1093,36 @@ const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
     TG(_BASE_WIN), KC_F1, KC_F2, KC_F3, KC_F4, KC_F5,               KC_NO, KC_NO, KC_NO, LBR_BRC, RBR_BRC, KC_F11,
     KC_TAB, KC_F6, KC_F7, KC_F8, KC_F9, KC_F10,                    C(A(KC_DEL)), KC_NO, KC_UP,   KC_NO,   KC_NO,   KC_F12,
     KC_LCTL, KC_LCTL, KC_NO, KC_NO, KC_NO, KC_NO,                   KC_NO, KC_LEFT, KC_DOWN, KC_RGHT, KC_MINS, PLU_EQ,
-    KC_LSFT, KC_NO, KC_NO, KC_NO, KC_NO, KC_NO, ZOOM_OUT,          KC_MPLY, KC_NO,   KC_NO,    KC_NO,   KC_NO,   KC_NO,   KC_NO,
+    KC_LSFT, KC_NO, KC_NO, TG(_COLOR), KC_NO, KC_NO, ZOOM_OUT,      KC_MPLY, KC_NO,   KC_NO,    KC_NO,   KC_NO,   KC_NO,   KC_NO,
            KC_NO, KC_NO, KC_LCTL, KC_NO, KC_SPC,                    KC_LCTL, KC_BSPC, KC_NO, KC_NO, KC_NO
+),
+
+/*
+ * Color switcher mode (_COLOR):
+ * Enter from either profile via Hold Nav + Tap C (TG(_COLOR)).
+ * Exit with Esc, Space, Enter, or the Nav thumb key (saves changes to EEPROM).
+ *
+ * LEFT HALF (20 Color Swatches + Profile Controls):
+ *   Col 0:        Esc = Exit | Tab = Switch Mac/Win | LCtl = Reset Default | LSft = Off/On
+ *   Row 0 (1-5):  Red, Coral, Orange, Amber, Yellow
+ *   Row 1 (Q-T):  Lime, Green, Mint, Neon Cyan (Mac def), Sky Blue
+ *   Row 2 (A-G):  Royal Blue, Indigo, Amethyst (Win def), Magenta, Hot Pink
+ *   Row 3 (Z-B):  Warm White, Pure White, Ice Blue, Lavender, Rose
+ *   Left knob:    Turn = Hue -/+  |  Press = Reset Default
+ *
+ * RIGHT HALF (Live Preview + Dimmer & Fine Tuning):
+ *   Row 0 (6-`):  6 direct brightness levels: Off (0%), 20%, 40%, 60%, 80%, 100%
+ *   I / K:        Brightness Up / Down
+ *   J / L:        Hue - / +
+ *   U / O:        Saturation - / + (pastel <-> vivid)
+ *   Right knob:   Turn = Brightness Up/Down  |  Press = Off/On
+ */
+[_COLOR] = LAYOUT(
+    CLR_EXIT,      CLR_SW00, CLR_SW01, CLR_SW02, CLR_SW03, CLR_SW04,           CLR_V0,   CLR_V1,     CLR_V2,     CLR_V3,     CLR_V4,   CLR_V5,
+    TG(_BASE_WIN), CLR_SW05, CLR_SW06, CLR_SW07, CLR_SW08, CLR_SW09,           KC_NO,    CLR_SAT_DN, CLR_VAL_UP, CLR_SAT_UP, KC_NO,    KC_NO,
+    CLR_RESET,     CLR_SW10, CLR_SW11, CLR_SW12, CLR_SW13, CLR_SW14,           KC_NO,    CLR_HUE_DN, CLR_VAL_DN, CLR_HUE_UP, KC_NO,    KC_NO,
+    CLR_TOGGLE,    CLR_SW15, CLR_SW16, CLR_SW17, CLR_SW18, CLR_SW19, CLR_RESET, CLR_TOGGLE, KC_NO,   KC_NO,      KC_NO,      KC_NO,    KC_NO,    KC_NO,
+                   KC_NO,    KC_NO,    KC_NO,    CLR_EXIT, CLR_EXIT,           CLR_EXIT, KC_NO,      KC_NO,      KC_NO,      KC_NO
 )
 };
 
@@ -708,12 +1136,13 @@ const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
  * ENCODER_CCW_CW(ccw, cw) lists the counter-clockwise action first. Both pairs
  * intentionally look reversed from the usual logical order because these
  * physical encoders are mounted with the opposite rotational orientation.
- * Every layer repeats the mapping so both knobs remain predictable while nav is held.
+ * In _COLOR mode, the left knob tunes hue and the right knob dims/brightens.
  */
 const uint16_t PROGMEM encoder_map[][NUM_ENCODERS][NUM_DIRECTIONS] = {
     [_BASE]        = { ENCODER_CCW_CW(MS_WHLR, MS_WHLL), ENCODER_CCW_CW(KC_VOLU, KC_VOLD) },
+    [_BASE_WIN]    = { ENCODER_CCW_CW(MS_WHLR, MS_WHLL), ENCODER_CCW_CW(KC_VOLU, KC_VOLD) },
     [_NAV_SYM]     = { ENCODER_CCW_CW(MS_WHLR, MS_WHLL), ENCODER_CCW_CW(KC_VOLU, KC_VOLD) },
     [_NAV_SYM_WIN] = { ENCODER_CCW_CW(MS_WHLR, MS_WHLL), ENCODER_CCW_CW(KC_VOLU, KC_VOLD) },
-    [_BASE_WIN]    = { ENCODER_CCW_CW(MS_WHLR, MS_WHLL), ENCODER_CCW_CW(KC_VOLU, KC_VOLD) },
+    [_COLOR]       = { ENCODER_CCW_CW(CLR_HUE_UP, CLR_HUE_DN), ENCODER_CCW_CW(CLR_VAL_UP, CLR_VAL_DN) },
 };
 #endif
