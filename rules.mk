@@ -11,3 +11,8 @@ MOUSEKEY_ENABLE = yes
 
 # The OLED shows a lifetime keypress total (persisted in EEPROM), not WPM, so
 # WPM_ENABLE is intentionally off - it only costs flash on the AVR build.
+
+# Trim unused QMK features so the AVR Pro Micro build fits with plenty of headroom.
+SPACE_CADET_ENABLE = no
+GRAVE_ESC_ENABLE = no
+MAGIC_ENABLE = no
